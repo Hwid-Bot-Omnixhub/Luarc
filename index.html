@@ -84,6 +84,20 @@
     </div>
   </aside>
 
+  <!-- Eruda mobile console — remove this block when you're done debugging -->
+  <script src="https://cdn.jsdelivr.net/npm/eruda"></script>
+  <script>
+    if (window.eruda) {
+      eruda.init({ useShadowDom: true });
+      window.addEventListener('error', (e) => {
+        console.error('[LUARC]', e.message, e.filename, e.lineno, e.colno);
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        console.error('[LUARC] unhandled:', e.reason);
+      });
+    }
+  </script>
+
   <script type="module" src="src/main.js"></script>
 </body>
 </html>
