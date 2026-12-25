@@ -2,43 +2,60 @@
 //
 // Pipeline:
 //   source
-//     ├─ expandMacros            (string, pre-parse)
-//     ├─ lex + parse             → AST
-//     ├─ AST passes              (identifier_mangle, control_flow, opaque_predicates,
-//     │                            dead_code, number_obfuscate, string_encrypt, decoy_blocks)
-//     ├─ emit                    → obfuscated Luau source
-//     ├─ protection wrappers     (anti_tamper, anti_hook, anti_timing, watermark)
-//     ├─ encode + runtime wrap   → final Luau script
+//     ├─ 1. macro expansion         (string, pre-parse)
+//     ├─ 2. lex + parse             → AST
+//     ├─ 3. AST passes              (identifier_mangle, control_flow,
+//     │                              opaque_predicates, dead_code,
+//     │                              number_obfuscate, string_encrypt,
+//     │                              decoy_blocks)
+//     ├─ 4. emit                    → obfuscated Luau source
+//     ├─ 5. source wrappers         (anti_tamper, anti_hook, anti_timing,
+//     │                              watermark)
+//     ├─ 6. encode + runtime wrap   → final Luau script
 //   final
 
 import { parse } from './parser.js';
 import { emitChunk } from './emitter.js';
 import { RUNTIME_SOURCE } from './vm_runtime.js';
-import { runPass } from './passes/_registry.js';
+import { mulberry32, hashString, encodePayload } from './util.js';
 import { PRESETS, resolveFlags } from './presets.js';
-import { mulberry32, seedFromString, hashString, encodePayload } from './util.js';
+import {
+  identifierMangle,
+  controlFlow,
+  opaquePredicates,
+  deadCode,
+  numberObfuscate,
+  stringEncrypt,
+  decoyBlocks,
+  antiTamper,
+  antiHook,
+  antiTiming,
+  watermark,
+} from './passed/index.js';
 
-const PASS_ORDER = [
-  // AST passes — run on the parsed chunk
-  { name: 'identifier_mangle', phase: 'ast', module: './passes/identifier_mangle.js' },
-  { name: 'control_flow',      phase: 'ast', module: './passes/control_flow.js' },
-  { name: 'opaque_predicates', phase: 'ast', module: './passes/opaque_predicates.js' },
-  { name: 'dead_code',         phase: 'ast', module: './passes/dead_code.js' },
-  { name: 'number_obfuscate',  phase: 'ast', module: './passes/number_obfuscate.js' },
-  { name: 'string_encrypt',    phase: 'ast', module: './passes/string_encrypt.js' },
-  { name: 'decoy_blocks',      phase: 'ast', module: './passes/decoy_blocks.js' },
+// ============================================================================
+// PASS REGISTRY — order matters
+// ============================================================================
+
+const AST_PASSES = [
+  { name: 'identifier_mangle', fn: identifierMangle },
+  { name: 'control_flow',      fn: controlFlow },
+  { name: 'opaque_predicates', fn: opaquePredicates },
+  { name: 'dead_code',         fn: deadCode },
+  { name: 'number_obfuscate',  fn: numberObfuscate },
+  { name: 'string_encrypt',    fn: stringEncrypt },
+  { name: 'decoy_blocks',      fn: decoyBlocks },
 ];
 
-const PROTECTION_ORDER = [
-  // Post-emit source wrappers
-  { name: 'anti_tamper', phase: 'source', module: './passes/anti_tamper.js' },
-  { name: 'anti_hook',   phase: 'source', module: './passes/anti_hook.js' },
-  { name: 'anti_timing', phase: 'source', module: './passes/anti_timing.js' },
-  { name: 'watermark',   phase: 'source', module: './passes/watermark.js' },
+const SOURCE_PASSES = [
+  { name: 'anti_tamper', fn: antiTamper },
+  { name: 'anti_hook',   fn: antiHook },
+  { name: 'anti_timing', fn: antiTiming },
+  { name: 'watermark',   fn: watermark },
 ];
 
 // ============================================================================
-// PUBLIC: runPipeline
+// PUBLIC API
 // ============================================================================
 
 export function runPipeline(source, options = {}) {
@@ -52,10 +69,9 @@ export function runPipeline(source, options = {}) {
   const presetFlags = PRESETS[preset] || {};
   const flags = resolveFlags(presetFlags, userFlags);
 
-  const startTime = performance.now();
-
-  // Seed → PRNG for deterministic obfuscation
-  const seed = deterministic ? (rawSeed >>> 0) : (Math.random() * 0xffffffff) >>> 0;
+  const seed = deterministic
+    ? (rawSeed >>> 0)
+    : (Math.random() * 0xffffffff) >>> 0;
   const rng = mulberry32(seed);
 
   const ctx = {
@@ -71,14 +87,19 @@ export function runPipeline(source, options = {}) {
       deadBlocks: 0,
       decoyBlocks: 0,
       functionsFlattened: 0,
+      macrosExpanded: 0,
       buildId: '',
+      elapsedMs: 0,
     },
   };
 
-  // ---- 1. macro expansion (string, pre-parse) ----
+  const t0 = performance.now();
+  const activeFlags = { ...flags };
+
+  // ---- 1. macro expansion (string-level, pre-parse) ----
   let src = source;
   if (flags.macro) {
-    src = runMacroExpansion(src, ctx);
+    src = expandMacros(src, ctx);
   }
 
   // ---- 2. parse ----
@@ -86,82 +107,92 @@ export function runPipeline(source, options = {}) {
   try {
     chunk = parse(src);
   } catch (err) {
-    throw new Error(`parse failed: ${err.message}`);
+    throw new Error(`parse: ${err.message}`);
   }
 
   // ---- 3. AST passes ----
-  const activeFlags = { ...flags };
-  for (const pass of PASS_ORDER) {
-    if (!flags[pass.name]) continue;
+  for (const pass of AST_PASSES) {
+    if (!flags[pass.name]) {
+      activeFlags[pass.name] = false;
+      continue;
+    }
     try {
-      chunk = runPass(pass, chunk, ctx);
+      const out = pass.fn(chunk, ctx);
+      if (out) chunk = out;
       activeFlags[pass.name] = true;
     } catch (err) {
-      // A failed pass should not abort the pipeline — degrade gracefully
-      console.warn(`pass ${pass.name} failed: ${err.message}`);
+      console.warn(`[obfuscator] pass "${pass.name}" failed: ${err.message}`);
       activeFlags[pass.name] = false;
     }
   }
 
   // ---- 4. emit ----
-  let outSource;
+  let obfuscated;
   try {
-    outSource = emitChunk(chunk);
+    obfuscated = emitChunk(chunk);
   } catch (err) {
-    throw new Error(`emit failed: ${err.message}`);
+    throw new Error(`emit: ${err.message}`);
   }
 
-  // ---- 5. protection wrappers (source-level) ----
-  for (const pass of PROTECTION_ORDER) {
-    if (!flags[pass.name]) continue;
+  // ---- 5. source wrappers ----
+  for (const pass of SOURCE_PASSES) {
+    if (!flags[pass.name]) {
+      activeFlags[pass.name] = false;
+      continue;
+    }
     try {
-      outSource = runPass(pass, outSource, ctx);
+      obfuscated = pass.fn(obfuscated, ctx);
       activeFlags[pass.name] = true;
     } catch (err) {
-      console.warn(`protection ${pass.name} failed: ${err.message}`);
+      console.warn(`[obfuscator] protection "${pass.name}" failed: ${err.message}`);
       activeFlags[pass.name] = false;
     }
   }
 
   // ---- 6. encode + runtime wrap ----
-  const finalCode = wrapWithRuntime(outSource, ctx, flags);
+  const buildId = computeBuildId(obfuscated, ctx.seed);
+  ctx.stats.buildId = buildId;
 
-  // ---- 7. stats ----
-  const elapsed = performance.now() - startTime;
-  ctx.stats.elapsedMs = elapsed;
+  const finalCode = buildRuntime({
+    payload: obfuscated,
+    buildId,
+    seed: ctx.seed,
+    flags,
+    ctx,
+  });
+
+  // ---- 7. finalize ----
+  ctx.stats.elapsedMs = Math.round(performance.now() - t0);
 
   return {
     code: finalCode,
     activeFlags,
     stats: ctx.stats,
-    seed,
+    seed: ctx.seed,
   };
 }
 
 // ============================================================================
-// MACRO EXPANSION (pre-parse, string-level)
+// MACRO EXPANSION — string-level, pre-parse
 // ============================================================================
 
-function runMacroExpansion(src, ctx) {
-  // --[[@macro name value]] or --[[@macro name=value]]
-  // Substitutes `__name__` tokens throughout the source with `value`.
-  const macroRe = /--\[\[@macro\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=]?\s*([^\]]*?)\]\]/g;
+function expandMacros(src, ctx) {
+  const re = /--\[\[\s*@macro\s+([A-Za-z_][A-Za-z0-9_]*)\s*=?\s*([^\]]*?)\]\]/g;
+
   const macros = new Map();
   let m;
-  while ((m = macroRe.exec(src)) !== null) {
+  while ((m = re.exec(src)) !== null) {
     macros.set(m[1], m[2].trim());
   }
   if (macros.size === 0) return src;
 
-  // Remove macro declarations
-  src = src.replace(macroRe, '');
+  let out = src.replace(re, '');
 
-  // Replace __name__ tokens with values
-  let out = src;
   for (const [name, value] of macros) {
-    const token = '__' + name + '__';
+    const token = `__${name}__`;
     out = out.split(token).join(value);
   }
+
   ctx.stats.macrosExpanded = macros.size;
   return out;
 }
@@ -170,50 +201,20 @@ function runMacroExpansion(src, ctx) {
 // RUNTIME WRAPPER
 // ============================================================================
 
-function wrapWithRuntime(obfuscatedSource, ctx, flags) {
-  // Encode the obfuscated source as a blob so the payload isn't readable
-  // directly in the final script. The runtime reconstructs and loadstrings it.
-  const buildId = computeBuildId(obfuscatedSource, ctx.seed);
-  ctx.stats.buildId = buildId;
+function buildRuntime({ payload, buildId, seed, flags, ctx }) {
+  const encoded = encodePayload(payload, seed, buildId);
 
-  const encoded = encodePayload(obfuscatedSource, ctx.seed, buildId);
-
-  // The runtime is a Luau script that:
-  //   1. Captures pristine references to critical globals
-  //   2. Decodes the payload
-  //   3. Verifies checksum
-  //   4. loadstrings and executes
-  const runtime = buildRuntimeScript({
-    encoded,
-    buildId,
-    seed: ctx.seed,
-    flags,
-    obfuscatedSourceLength: obfuscatedSource.length,
-  });
-
-  return runtime;
-}
-
-function buildRuntimeScript({ encoded, buildId, seed, flags, obfuscatedSourceLength }) {
-  // The runtime uses a local environment so the payload doesn't pollute _G.
-  // The decoder is derived from the RUNTIME_SOURCE constant (in vm_runtime.js)
-  // which contains the full executable logic. We inject the encoded data as
-  // local assignments.
-
-  const payloadAsLuau = toLuauStringLiteral(encoded);
-  const idAsLuau = JSON.stringify(buildId);
+  const payloadLiteral = toLuauStringLiteral(encoded);
+  const buildIdLiteral = JSON.stringify(buildId);
   const seedHex = '0x' + (seed >>> 0).toString(16);
-  const expectedLen = obfuscatedSourceLength;
+  const expectedLen = payload.length;
 
-  // Template — RUNTIME_SOURCE is a Luau template with {PAYLOAD} {BUILD_ID}
-  // {SEED} {EXPECTED_LEN} placeholders that we substitute.
   let runtime = RUNTIME_SOURCE;
-  runtime = runtime.replace('{{PAYLOAD}}', payloadAsLuau);
-  runtime = runtime.replace('{{BUILD_ID}}', idAsLuau);
+  runtime = runtime.replace('{{PAYLOAD}}', payloadLiteral);
+  runtime = runtime.replace('{{BUILD_ID}}', buildIdLiteral);
   runtime = runtime.replace('{{SEED}}', seedHex);
   runtime = runtime.replace('{{EXPECTED_LEN}}', String(expectedLen));
 
-  // Optionally embed an anti-leak watermark comment at the very top
   if (flags.watermark) {
     runtime = `--[BISHOP-OBF-${buildId}]--\n` + runtime;
   }
@@ -222,21 +223,18 @@ function buildRuntimeScript({ encoded, buildId, seed, flags, obfuscatedSourceLen
 }
 
 function computeBuildId(source, seed) {
-  // Deterministic build ID: hash(source + seed) → short hex string.
-  // Used for leak tracing — the ID is embedded in output and can identify
-  // which build leaked.
   const raw = source + '|' + (seed >>> 0);
-  const h1 = hashString(raw, 0x811c9dc5);
-  const h2 = hashString(raw + '|b', 0x1000193);
-  const h3 = hashString(raw + '|c', 0x9e3779b9);
-  return ((h1 >>> 0).toString(16).padStart(8, '0') +
-          (h2 >>> 0).toString(16).padStart(8, '0') +
-          (h3 >>> 0).toString(16).padStart(8, '0')).toUpperCase();
+  const a = hashString(raw, 0x811c9dc5);
+  const b = hashString(raw + '|b', 0x1000193);
+  const c = hashString(raw + '|c', 0x9e3779b9);
+  return (
+    (a >>> 0).toString(16).padStart(8, '0') +
+    (b >>> 0).toString(16).padStart(8, '0') +
+    (c >>> 0).toString(16).padStart(8, '0')
+  ).toUpperCase();
 }
 
 function toLuauStringLiteral(s) {
-  // Escape a JS string into a Luau double-quoted string literal.
-  // Uses \xNN escapes for non-printable and quote characters.
   let out = '"';
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
@@ -253,13 +251,21 @@ function toLuauStringLiteral(s) {
 }
 
 // ============================================================================
-// PASS RUNNER — unified interface for AST passes and source passes
+// DEBUG / INSPECTION
 // ============================================================================
 
-// The pass modules are imported lazily via dynamic import, but since
-// runPipeline is synchronous and dynamic import is async, we need a
-// preloaded registry. The passes/_registry.js module does the static
-// imports at module-evaluation time, and runPass dispatches to them.
+export function describePipeline() {
+  return {
+    astPasses: AST_PASSES.map((p) => p.name),
+    sourcePasses: SOURCE_PASSES.map((p) => p.name),
+    presets: Object.keys(PRESETS),
+  };
+}
 
-// (The registry is imported at the top of this file. Its runPass function
-//  handles both AST and source passes based on the pass object's `phase`.)
+export function activePassNames(flags) {
+  const out = [];
+  for (const p of AST_PASSES) if (flags[p.name]) out.push(p.name);
+  for (const p of SOURCE_PASSES) if (flags[p.name]) out.push(p.name);
+  if (flags.macro) out.unshift('macro');
+  return out;
+}
