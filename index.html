@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Luarc — Luau Obfuscator</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+  <header>
+    <h1>LUARC <span>// luau obfuscator</span></h1>
+    <div class="stats" id="stats">
+      <span>in: <b id="stat-in">0</b></span>
+      <span>out: <b id="stat-out">0</b></span>
+      <span>ratio: <b id="stat-ratio">—</b></span>
+      <span>flags: <b id="stat-flags">0</b></span>
+    </div>
+  </header>
+
+  <main>
+    <section class="pane">
+      <div class="pane-header">
+        <span>SOURCE</span>
+        <button id="btn-clear" class="ghost">clear</button>
+      </div>
+      <div class="editor-wrap">
+        <div class="gutter" id="gutter-in"></div>
+        <textarea id="input" spellcheck="false" autocomplete="off"
+          autocapitalize="off" autocorrect="off"
+          placeholder="-- paste luau source here"></textarea>
+      </div>
+    </section>
+
+    <section class="pane">
+      <div class="pane-header">
+        <span>OUTPUT</span>
+        <div class="actions">
+          <button id="btn-copy" class="ghost">copy</button>
+          <button id="btn-download" class="ghost">download</button>
+        </div>
+      </div>
+      <div class="editor-wrap">
+        <div class="gutter" id="gutter-out"></div>
+        <textarea id="output" spellcheck="false" readonly></textarea>
+      </div>
+    </section>
+  </main>
+
+  <aside class="sidebar">
+    <div class="section">
+      <h3>PRESET</h3>
+      <div class="presets" id="presets">
+        <button data-preset="light">light</button>
+        <button data-preset="medium">medium</button>
+        <button data-preset="maximum" class="active">maximum</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <h3>PROTECTION FLAGS</h3>
+      <label><input type="checkbox" data-flag="macro" checked> macro expand</label>
+      <label><input type="checkbox" data-flag="identifier_mangle" checked> identifier mangle</label>
+      <label><input type="checkbox" data-flag="control_flow" checked> control flow flatten</label>
+      <label><input type="checkbox" data-flag="opaque_predicates" checked> opaque predicates</label>
+      <label><input type="checkbox" data-flag="dead_code" checked> dead code inject</label>
+      <label><input type="checkbox" data-flag="number_obfuscate" checked> number obfuscate</label>
+      <label><input type="checkbox" data-flag="string_encrypt" checked> string encrypt</label>
+      <label><input type="checkbox" data-flag="decoy_blocks" checked> decoy blocks</label>
+      <label><input type="checkbox" data-flag="anti_tamper" checked> anti-tamper checksum</label>
+      <label><input type="checkbox" data-flag="anti_hook" checked> anti-hook probe</label>
+      <label><input type="checkbox" data-flag="anti_timing" checked> anti-timing</label>
+      <label><input type="checkbox" data-flag="watermark" checked> watermark embed</label>
+    </div>
+
+    <div class="section">
+      <h3>SEED</h3>
+      <input type="text" id="seed" placeholder="random seed (optional)">
+      <label class="inline"><input type="checkbox" id="deterministic"> deterministic</label>
+    </div>
+
+    <div class="section">
+      <button id="btn-obfuscate" class="primary">OBFUSCATE</button>
+    </div>
+  </aside>
+
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>
