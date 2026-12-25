@@ -1,87 +1,128 @@
-// src/passes/number_obfuscate.js
+// src/passes/control_flow.js
 //
-// Replaces every numeric literal with an arithmetic expression that evaluates
-// to the same value. No hex, no bit-level magic — pure decimal math.
+// Flattens function bodies into state machines.
 //
-// Design:
-//   - For integers in [0, 2^31]:    v  →  (bit32.bxor(A, B) + C)
-//       where A, B are random 31-bit ints, C = v - bit32.bxor(A, B).
-//       C may be negative — Luau handles that fine.
-//       bit32.bxor isn't reversible without A and B, so the static reader
-//       can't recover v directly.
-//   - For integers outside that range:  v → (A * B + C)
-//       A, B random small ints, C = v - A*B.
-//   - For floats / very large values:  leave as-is (avoid precision loss).
+//   local _s<rand> = <start>
+//   while true do
+//     if _s<rand> == <k1> then
+//       -- original stmt 1
+//       _s<rand> = <k2>
+//     elseif _s<rand> == <k2> then
+//       -- original stmt 2
+//       _s<rand> = <k3>
+//     ...
+//     else
+//       break
+//     end
+//   end
 //
-// No hex anywhere. All emitted literals are decimal.
+// State values are random 32-bit unsigned integers, non-sequential.
+// Start state is chosen randomly from the state set.
 //
-// Performance: adds 2-3 arithmetic ops per literal. For most code the cost
-// is negligible. In numeric-heavy inner loops it's measurable — but the
-// alternative (hex obfuscation) provides no real protection anyway.
+// Statements that end with `return` exit the function — no `_s = ...` after.
+// Nested loops inside original statements keep their own break/continue
+// semantics — those keywords act on the innermost loop.
+//
+// Performance:
+//   - Dispatch is O(N) per state transition (if-elseif chain).
+//   - For most Roblox scripts this is negligible.
+//   - For hot functions with many statements, measurable overhead.
+//
+// Local budget: +1 local per flattened function (_s<rand>). Nested functions
+// get their own state machine. Total locals per function well under 200.
 
 import {
   transform,
-  Number as NumNode,
-  BinOp,
-  Call,
   Ident,
+  Number as NumNode,
+  Local,
+  While,
+  If,
+  Assignment,
+  Block,
+  Bool,
+  BinOp,
+  Break,
 } from '../ast.js';
 
-const MAX_BIT32 = 0x7FFFFFFF;   // bit32.bxor treats as unsigned 32-bit; keep non-negative
-const SAFE_INT  = 1 << 30;      // 2^30 — safe upper bound for arithmetic split
-
-export function numberObfuscate(chunk, ctx) {
+export function controlFlow(chunk, ctx) {
   const { rng } = ctx;
   let count = 0;
 
   const newChunk = transform(chunk, (n) => {
-    if (n.type !== 'Number') return undefined;
+    const body = n.body;
+    if (!body || !body.body || body.body.length < 3) return undefined;
 
-    const raw = n.value;
-    const val = Number(raw);
-
-    // Skip non-finite, NaN, scientific-notation extremes, and negatives
-    if (!Number.isFinite(val)) return undefined;
-    if (val < 0) return undefined;                 // UnOp('-') wraps this
-    if (val > Number.MAX_SAFE_INTEGER) return undefined;
-
-    const isInt = Number.isInteger(val);
-
-    if (isInt && val <= MAX_BIT32) {
+    if (n.type === 'Function' ||
+        n.type === 'LocalFunction' ||
+        n.type === 'FunctionDecl') {
+      n.body = flattenBody(body, rng);
       count++;
-      return makeBitXorExpr(val, rng);
-    }
-    if (isInt && val <= SAFE_INT * 4) {
-      count++;
-      return makeMulAddExpr(val, rng);
-    }
-    if (!isInt) {
-      count++;
-      return makeFloatSplit(val, rng);
+      return n;
     }
     return undefined;
   });
 
-  ctx.stats.numbersObfuscated = count;
+  ctx.stats.functionsFlattened = count;
   return newChunk;
 }
 
 // ---------------------------------------------------------------------------
-// EXPRESSION BUILDERS
+// BODY FLATTENING
 // ---------------------------------------------------------------------------
 
-function rngInt(rng, max) {
-  return Math.floor(rng() * max) >>> 0;
+function flattenBody(bodyNode, rng) {
+  const stmts = bodyNode.body;
+  if (!stmts || stmts.length < 3) return bodyNode;
+
+  const states = assignStates(stmts.length, rng);
+  const nextState = states.slice(1).concat([0]);
+
+  const stateVar = '_s' + Math.floor(rng() * 0xFFFF).toString(36);
+  const startState = states[0];
+
+  const branches = [];
+  for (let i = 0; i < stmts.length; i++) {
+    const stmt = stmts[i];
+    const st = states[i];
+    const next = nextState[i];
+
+    let branchBody;
+    if (stmt.type === 'Return') {
+      branchBody = [stmt];
+    } else {
+      branchBody = [
+        stmt,
+        Assignment([Ident(stateVar)], '=', [NumNode(String(next))]),
+      ];
+    }
+
+    const cond = BinOp('==', Ident(stateVar), NumNode(String(st)));
+    branches.push({ condition: cond, body: Block(branchBody) });
+  }
+
+  const first = branches[0];
+  const elseifs = branches.slice(1);
+  const ifChain = If(first.condition, first.body, elseifs, Block([Break()]));
+
+  const stateInit = Local([stateVar], [NumNode(String(startState))]);
+  const whileLoop = While(Bool(true), Block([ifChain]));
+
+  return Block([stateInit, whileLoop]);
 }
 
-function makeBitXorExpr(v, rng) {
-  // v = bit32.bxor(A, B) + C
-  const A = rngInt(rng, MAX_BIT32);
-  const B = rngInt(rng, MAX_BIT32);
-  const xorVal = (A ^ B) >>> 0;   // JS bitwise XOR matches bit32.bxor for non-negatives
-  const C = v - xorVal;
+// ---------------------------------------------------------------------------
+// HELPERS
+// ---------------------------------------------------------------------------
 
-  // bit32.bxor(A, B) + C
-  const xorCall = Call(Ident('bit32').__field('bxor'), [NumNode(String(A)), NumNode(String(B))]);
-  // ... see below, need Field node not a __field method
+function assignStates(n, rng) {
+  const seen = new Set();
+  const out = [];
+  while (out.length < n) {
+    const s = Math.floor(rng() * 0xFFFFFFFF) >>> 0;
+    if (s === 0 || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
 }
