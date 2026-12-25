@@ -7,7 +7,6 @@
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-
   <header>
     <h1>LUARC <span>// luau obfuscator</span></h1>
     <div class="stats" id="stats">
@@ -84,20 +83,27 @@
     </div>
   </aside>
 
-  <!-- Eruda mobile console — remove this block when you're done debugging -->
-  <script src="https://cdn.jsdelivr.net/npm/eruda"></script>
-  <script>
-    if (window.eruda) {
-      eruda.init({ useShadowDom: true });
-      window.addEventListener('error', (e) => {
-        console.error('[LUARC]', e.message, e.filename, e.lineno, e.colno);
-      });
-      window.addEventListener('unhandledrejection', (e) => {
-        console.error('[LUARC] unhandled:', e.reason);
-      });
-    }
-  </script>
-
   <script type="module" src="src/main.js"></script>
+  <script>
+    // Boot check — if the ES module graph fails to load, surface the error
+    // to Eruda and warn loudly. No fallback obfuscator; just visibility.
+    (function () {
+      var loaded = false;
+      var origLog = console.log;
+      // main.js logs "[LUARC] ready" on successful init.
+      console.log = function () {
+        if (arguments[0] && String(arguments[0]).indexOf('[LUARC]') === 0) loaded = true;
+        return origLog.apply(console, arguments);
+      };
+      window.addEventListener('error', function (e) {
+        if (window.eruda) console.error('[LUARC-BOOT-ERR]', e.message, e.filename + ':' + e.lineno);
+      });
+      setTimeout(function () {
+        if (!loaded && window.eruda) {
+          console.error('[LUARC-BOOT] main.js did not initialize within 2s. Check Network tab for 404s on src/*.js and src/passed/*.js.');
+        }
+      }, 2000);
+    })();
+  </script>
 </body>
 </html>
